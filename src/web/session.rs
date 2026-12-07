@@ -165,8 +165,12 @@ pub enum TunnelStatus {
 /// Public tunnel class.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum TunnelKind {
+    /// Defined and run by this console.
     User,
+    /// Run by this console on behalf of an `ltr web` or `ltr ssh` invocation.
     System,
+    /// Run by another `ltr` process on this machine and only observed here.
+    External,
 }
 
 /// Web console runtime mode.
@@ -216,6 +220,9 @@ pub struct TunnelInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_proto: Option<ServiceProto>,
     pub stats: TunnelStatsSnapshot,
+    /// Process owning an [`TunnelKind::External`] tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 
 /// Protocol a tunneled local service was fingerprinted as speaking.
@@ -379,6 +386,15 @@ pub(crate) fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+/// Formats Unix seconds the way tunnel timestamps are stored.
+pub(crate) fn unix_rfc3339(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+        .and_then(|time| time.format(&Rfc3339).ok())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 
 #[cfg(test)]

@@ -16,6 +16,7 @@ pub fn router() -> Router<WebState> {
     Router::new()
         .route("/session", get(get_session))
         .route("/tunnels", get(list_tunnels).post(create_tunnel))
+        .route("/instances", get(list_instances))
         .route("/tunnels/:id", put(update_tunnel).delete(delete_tunnel))
         .route("/tunnels/:id/start", post(start_tunnel))
         .route("/tunnels/:id/stop", post(stop_tunnel))
@@ -54,6 +55,10 @@ async fn get_session(State(state): State<WebState>) -> Json<SessionInfo> {
 
 async fn list_tunnels(State(state): State<WebState>) -> Json<Vec<TunnelInfo>> {
     Json(state.list_tunnels().await)
+}
+
+async fn list_instances(State(state): State<WebState>) -> Json<Vec<TunnelInfo>> {
+    Json(state.list_instances().await)
 }
 
 async fn create_tunnel(

@@ -19,6 +19,7 @@ export default function App() {
   const [currentLang, setCurrentLang] = useState(lang);
   const [session, setSession] = useState(null);
   const [tunnels, setTunnels] = useState([]);
+  const [instances, setInstances] = useState([]);
   const [authed, setAuthed] = useState(null); // null=checking, false=locked, true=ok
   const [editing, setEditing] = useState(null); // tunnel object | 'new'
   const [deleting, setDeleting] = useState(null);
@@ -32,7 +33,11 @@ export default function App() {
 
   const poll = useCallback(async () => {
     try {
-      const [nextSession, nextTunnels] = await Promise.all([api.session(), api.listTunnels()]);
+      const [nextSession, nextTunnels, nextInstances] = await Promise.all([
+        api.session(),
+        api.listTunnels(),
+        api.listInstances(),
+      ]);
       const now = Date.now();
       const prev = ratesRef.current;
       const nextRates = {};
@@ -56,6 +61,7 @@ export default function App() {
       setRates(nextRates);
       setSession(nextSession);
       setTunnels(nextTunnels);
+      setInstances(nextInstances);
       setAuthed(true);
       setLoadError('');
     } catch (err) {
@@ -119,7 +125,9 @@ export default function App() {
   };
 
   const ratesNow = rates;
-  const running = tunnels.filter((item) => item.status === 'running' || item.status === 'starting');
+  // Console-managed tunnels first, then tunnels other ltr processes run here.
+  const cards = [...tunnels, ...instances];
+  const running = cards.filter((item) => item.status === 'running' || item.status === 'starting');
   let totalRate = 0;
   for (const item of running) {
     const r = ratesNow[item.id];
@@ -138,6 +146,14 @@ export default function App() {
   }
 
   const remote = session && session.mode !== 'Local';
+  // The banner names how to reach this machine; an `ltr ssh` running beside
+  // the console counts even though the console does not manage it.
+  const sshInstance = instances.find(
+    (item) => item.kind === 'external' && item.config.name === 'ssh' && item.remote_port,
+  );
+  const sshEndpoint =
+    (session && session.ssh_remote_endpoint) ||
+    (sshInstance ? `${sshInstance.config.to}:${sshInstance.remote_port}` : null);
 
   return html`
     <div class="stack">
@@ -162,8 +178,8 @@ export default function App() {
                   ? html`<a class="lnk" href=${session.web_remote_url} rel="noopener"
                       target="_blank">${session.web_remote_url}</a>`
                   : ''}
-                ${session.ssh_remote_endpoint
-                  ? html`<span class="lnk mono">${session.ssh_remote_endpoint}</span>`
+                ${sshEndpoint
+                  ? html`<span class="lnk mono">${sshEndpoint}</span>`
                   : ''}
                 <div class="warn-note">${t('app.remoteWarning')}</div>
               </div>
@@ -173,7 +189,7 @@ export default function App() {
 
       <div class="summary">
         <div class="bignum">
-          <span class="n ok">${running.length}<small>/ ${tunnels.length}</small></span>
+          <span class="n ok">${running.length}<small>/ ${cards.length}</small></span>
           <span class="l">${t('app.running')}</span>
         </div>
         <div class="bignum">
@@ -191,13 +207,14 @@ export default function App() {
       ${loadError ? html`<div class="load-error" role="alert">${t('app.loadFailed')}：${loadError}</div>` : ''}
 
       <div class="tunnel-list">
-        ${tunnels.length === 0
+        ${cards.length === 0
           ? html`<div class="empty">${t('app.empty')}</div>`
-          : tunnels.map(
+          : cards.map(
               (item) => html`
                 <${TunnelCard}
                   key=${item.id}
                   tunnel=${item}
+                  remote=${!!remote}
                   rateIn=${(ratesNow[item.id] || {}).in || 0}
                   rateOut=${(ratesNow[item.id] || {}).out || 0}
                   logsOpen=${!!logsOpen[item.id]}

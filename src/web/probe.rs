@@ -1,11 +1,13 @@
 //! Best-effort local-service protocol probe for the web console.
 //!
-//! On explicit user request (`POST /api/tunnels/:id/probe`), the console
-//! connects to the forwarded local service once and fingerprints what it
-//! speaks, so the topology can show the protocol and only link services a
-//! browser can actually open (http/https). The probe is never run
-//! automatically: it writes a request to a service the user did not ask us
-//! to touch. It carries no user data and validates nothing.
+//! The console fingerprints the protocol a tunnel's local service speaks so
+//! the topology can show it and link only what a browser can open
+//! (http/https). The probe runs once on its own when a tunnel starts, and
+//! once for each tunnel another `ltr` process on this machine exposes; the
+//! detect action (`POST /api/tunnels/:id/probe`) repeats it on request. Each
+//! run is a single connection carrying a plaintext `GET /` and no user data,
+//! sent only to services that are already being exposed through a relay. It
+//! validates nothing.
 
 #![allow(missing_docs)]
 
@@ -82,9 +84,9 @@ use tokio::sync::Mutex;
 use super::runtime::TunnelRuntime;
 use super::session::{conflict, StateError, TunnelStatus};
 
-/// Probe a running tunnel's local service on explicit request and record the
-/// detected protocol on the runtime. The tunnel is re-checked after the
-/// network round-trip so a stop or retarget in the meantime is not overwritten.
+/// Probe a running tunnel's local service and record the detected protocol on
+/// the runtime. The tunnel is re-checked after the network round-trip so a
+/// stop or retarget in the meantime is not overwritten.
 pub(crate) async fn detect_tunnel_service(
     entry: &Arc<Mutex<TunnelRuntime>>,
 ) -> Result<ServiceProto, StateError> {

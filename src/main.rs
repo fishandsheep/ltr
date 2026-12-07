@@ -26,5 +26,15 @@ async fn main() -> Result<()> {
     } else {
         cli::init_logging(&eff.log_level, eff.log_json);
     }
-    run(args, eff).await
+    if let Err(err) = run(args, eff).await {
+        // Being refused because another instance already forwards the same
+        // local endpoint is a final answer, not a hiccup: it gets its own exit
+        // status so service managers stop restarting instead of looping on it.
+        if err.is::<cli::DuplicateTunnel>() {
+            eprintln!("Error: {err:?}");
+            std::process::exit(cli::EXIT_DUPLICATE_TUNNEL);
+        }
+        return Err(err);
+    }
+    Ok(())
 }

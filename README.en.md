@@ -86,6 +86,16 @@ ltr web -t your-server.example    # HTTPS console, remote port 7836 by default
 ltr ssh -t your-server.example    # SSH tunnel (ssh user@your-server.example -p 2222), remote port 2222 by default
 ```
 
+Remote ports are fixed by default (`-p` changes them). When the requested port is still
+held by a tunnel whose client went away without closing its control connection, for
+example after a power loss or reboot, the relay asks that holder to answer, then hands
+the port to the new client when nobody does, so the port survives a restart. A holder
+that is still alive keeps its port and the new client gets a random one, called out in
+its startup output; ports held by other programs are never taken. The relay performs the
+takeover, so upgrade it to a version with this behaviour (the wire protocol is unchanged
+and older clients benefit from a newer relay as well). `ltr -l` and the Web console always
+show the port the relay actually assigned.
+
 Remote mode terminates HTTPS locally (auto-generated self-signed certificate and a
 dedicated bearer token; only file paths are printed, never secrets). After login the
 token lives in `sessionStorage`, and every `/api/*` request carries it. Managed tunnel
@@ -100,6 +110,14 @@ targets stay on loopback.
 - **Mobile-first**: below 640px the topology becomes a vertical rail.
 - **Respects system settings**: animations degrade to static arrows under
   `prefers-reduced-motion`.
+- **Service protocol detection**: once a tunnel starts, the console identifies by itself
+  whether the local service speaks http, https, ssh, or something else. For http/https
+  both the local service and the remote relay address become links that open in a new
+  tab; ssh and other non-Web protocols are shown but not clickable. When the console is
+  opened remotely the local address is not a link (it would point at the visitor's own
+  machine); use the remote relay address instead.
+- **External instances**: tunnels run by other ltr processes on the machine (such as
+  `ltr ssh` or `ltr 8000`) are listed too, read-only, since their own process manages them.
 - Zero-build frontend (Preact + htm embedded as ES modules in the binary).
 
 ## Configuration and instance management

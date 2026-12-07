@@ -7,16 +7,12 @@ import { formatRate } from '../lib.mjs';
  * Packets animate while traffic flows; `prefers-reduced-motion` swaps the
  * animation for static arrows (CSS). Vertical layout below 640px (CSS).
  */
-export function Topology({ tunnel, rateIn, rateOut }) {
+export function Topology({ tunnel, rateIn, rateOut, localLinkable = true }) {
   const stats = tunnel.stats || { active_connections: 0, bytes_in: 0, bytes_out: 0 };
   const live = rateIn > 0 || rateOut > 0;
-  const remoteEndpoint = tunnel.remote_port
-    ? `${tunnel.config.to}:${tunnel.remote_port}`
-    : t('topo.assigning');
-  const localAddress = `${tunnel.config.local_host}:${tunnel.config.local_port}`;
 
-  // The console fingerprints the forwarded service when the user asks for it
-  // (the detect action on the card). Only browser-openable protocols get a
+  // The console fingerprints the forwarded service when the tunnel starts
+  // (and again on the detect action). Only browser-openable protocols get a
   // link (with the right scheme); ssh/tcp and undetected services render as
   // inert text so clicks never dead-end.
   const proto = tunnel.service_proto || null;
@@ -24,14 +20,20 @@ export function Topology({ tunnel, rateIn, rateOut }) {
   const linkable = proto === 'http' || proto === 'https';
   const protoBadge = proto ? html`<span class="topo-proto">${proto.toUpperCase()}</span>` : null;
 
+  // Bracket IPv6 literals so the host stays a valid URL authority.
+  const urlHost = (host) =>
+    host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+
   // Endpoint boxes open the service in a new tab when the protocol is
   // http/https; everything else stays inert.
-  const endpoint = (address, label) =>
-    linkable
-      ? html`<a class="topo-box topo-link" href=${`${scheme}://${address}`}
+  const endpoint = (host, port, openable) => {
+    const address = `${host}:${port}`;
+    return linkable && openable
+      ? html`<a class="topo-box topo-link" href=${`${scheme}://${urlHost(host)}:${port}`}
           target="_blank" rel="noopener noreferrer"
-          title=${t('topo.openTab')}>${label || address}${protoBadge}</a>`
-      : html`<span class="topo-box">${label || address}${protoBadge}</span>`;
+          title=${t('topo.openTab')}>${address}${protoBadge}</a>`
+      : html`<span class="topo-box">${address}${protoBadge}</span>`;
+  };
 
   return html`
     <div class="topo" data-live=${live ? 'on' : 'off'} role="img"
@@ -40,7 +42,7 @@ export function Topology({ tunnel, rateIn, rateOut }) {
 
       <div class="topo-rail">
         <div class="topo-node">
-          ${endpoint(localAddress)}
+          ${endpoint(tunnel.config.local_host, tunnel.config.local_port, localLinkable)}
           <span class="topo-cap">${t('topo.local')}</span>
         </div>
         <div class="topo-seg">
@@ -63,8 +65,8 @@ export function Topology({ tunnel, rateIn, rateOut }) {
         </div>
         <div class="topo-node">
           ${tunnel.remote_port
-            ? endpoint(remoteEndpoint)
-            : html`<span class="topo-box">${remoteEndpoint}</span>`}
+            ? endpoint(tunnel.config.to, tunnel.remote_port, true)
+            : html`<span class="topo-box">${t('topo.assigning')}</span>`}
           <span class="topo-cap">${t('topo.relay')}</span>
         </div>
         <div class="topo-seg">

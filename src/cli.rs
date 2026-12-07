@@ -5,6 +5,10 @@ use std::{
     ffi::OsString,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -715,6 +719,59 @@ fn record_ready_hook(
     })
 }
 
+/// Keeps one run-registry record in step with the remote port the relay
+/// actually assigned, which can change at any reconnect.
+struct RemoteRecord {
+    kind: String,
+    to: String,
+    requested_port: u16,
+    record: Option<Record>,
+}
+
+impl RemoteRecord {
+    fn new(kind: &str, to: &str, requested_port: u16) -> Self {
+        Self {
+            kind: kind.to_string(),
+            to: to.to_string(),
+            requested_port,
+            record: None,
+        }
+    }
+
+    /// Writes the initial record once the local endpoint is known, returning
+    /// the remote port it names. `remote_port` is the port the relay assigned
+    /// when the tunnel is already up; before that the requested one stands in.
+    fn register(&mut self, local: String, remote_port: Option<u16>) -> u16 {
+        let remote_port = remote_port.unwrap_or(self.requested_port);
+        let record = Record::new(
+            &self.kind,
+            local,
+            Some(format!("{}:{remote_port}", self.to)),
+            Some(self.to.clone()),
+        );
+        let _ = record.write();
+        self.record = Some(record);
+        remote_port
+    }
+
+    /// Records a newly assigned remote port. Returns a line to print when the
+    /// record changed.
+    fn reassigned(&mut self, remote_port: u16) -> Option<String> {
+        let record = self.record.as_ref()?;
+        let remote = format!("{}:{remote_port}", self.to);
+        if record.remote.as_deref() == Some(remote.as_str()) {
+            return None;
+        }
+        let updated = record.with_remote(remote);
+        let _ = updated.write();
+        self.record = Some(updated);
+        Some(format!(
+            "Remote port changed to {}:{}",
+            self.to, remote_port
+        ))
+    }
+}
+
 /// Runs parsed CLI command with fully resolved settings.
 pub async fn run(args: Args, eff: Eff) -> Result<()> {
     if let Err(err) = validate(&args, &eff) {
@@ -939,6 +996,38 @@ async fn warn_if_no_local_service(local_host: &str, local_port: u16) {
     }
 }
 
+/// Exit status of a start refused because another instance already forwards
+/// the same local endpoint. Retrying cannot change that outcome, so service
+/// managers should not restart on it (systemd: `RestartPreventExitStatus=3`).
+pub const EXIT_DUPLICATE_TUNNEL: i32 = 3;
+
+/// Another running instance already forwards the same local endpoint.
+#[derive(Debug)]
+pub struct DuplicateTunnel {
+    local: String,
+    local_port: u16,
+    kind: String,
+    pid: u32,
+    remote: Option<String>,
+}
+
+impl std::fmt::Display for DuplicateTunnel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "an LTR {} for {} is already running (pid {}, remote {}).\n\n\
+             Stop it first with: ltr -s {}",
+            self.kind,
+            self.local,
+            self.pid,
+            self.remote.as_deref().unwrap_or("-"),
+            self.local_port
+        )
+    }
+}
+
+impl std::error::Error for DuplicateTunnel {}
+
 /// Fails when a live instance already forwards the same local endpoint.
 /// Duplicate tunnels on one local port are almost always an accident: the
 /// second run gets a different remote port and shadows the first, and
@@ -951,15 +1040,14 @@ fn reject_duplicate_tunnel(local_host: &str, local_port: u16) -> Result<()> {
         .into_iter()
         .find(|record| matches!(record.kind.as_str(), "tunnel" | "ssh") && record.local == local);
     match existing {
-        Some(existing) => bail!(
-            "an LTR {} for {local} is already running (pid {}, remote {}).
-
-\
-             Stop it first with: ltr -s {local_port}",
-            existing.kind,
-            existing.pid,
-            existing.remote.as_deref().unwrap_or("-"),
-        ),
+        Some(existing) => Err(DuplicateTunnel {
+            local,
+            local_port,
+            kind: existing.kind,
+            pid: existing.pid,
+            remote: existing.remote,
+        }
+        .into()),
         None => Ok(()),
     }
 }
@@ -984,30 +1072,35 @@ async fn run_tunnel(local_args: LocalArgs, kind: &str) -> Result<()> {
         "LTR local tunnel"
     }
     .to_string();
+    let mut ready_tx = Some(ready_tx);
     tokio::spawn(async move {
+        let mut record = RemoteRecord::new(&kind, &to, requested_port);
         while let Some(event) = events_rx.recv().await {
-            if let TunnelEvent::Started {
-                remote_port: Some(remote_port),
-            } = event
-            {
-                // The relay reassigns occupied ports; surface the change so the
-                // requested port is never silently missing.
-                if requested_port != 0 && remote_port != requested_port {
-                    println!(
-                        "Remote port {requested_port} is already in use; using {remote_port} instead"
-                    );
+            match event {
+                TunnelEvent::Started { remote_port } => {
+                    let (Some(ready_tx), Some(remote_port)) = (ready_tx.take(), remote_port) else {
+                        continue;
+                    };
+                    // The relay reassigns occupied ports; surface the change so the
+                    // requested port is never silently missing.
+                    let remote_port =
+                        record.register(format!("{local_host}:{local_port}"), Some(remote_port));
+                    if requested_port != 0 && remote_port != requested_port {
+                        println!(
+                            "Remote port {requested_port} is already in use; using {remote_port} instead"
+                        );
+                    }
+                    let _ = ready_tx.send(vec![format!(
+                        "{label}: {local_host}:{local_port} -> {to}:{remote_port}"
+                    )]);
                 }
-                let record = Record::new(
-                    &kind,
-                    format!("{local_host}:{local_port}"),
-                    Some(format!("{to}:{remote_port}")),
-                    Some(to.clone()),
-                );
-                let _ = record.write();
-                let _ = ready_tx.send(vec![format!(
-                    "{label}: {local_host}:{local_port} -> {to}:{remote_port}"
-                )]);
-                break;
+                // The registry entry must follow the port visitors can reach now.
+                TunnelEvent::RemotePort(remote_port) => {
+                    if let Some(note) = record.reassigned(remote_port) {
+                        println!("{note}");
+                    }
+                }
+                _ => {}
             }
         }
     });
@@ -1069,9 +1162,7 @@ async fn probe_local_services(records: &[Record]) -> Vec<Option<bool>> {
 
 /// Splits a `host:port` record endpoint; `None` when no trailing port parses.
 fn split_local_endpoint(endpoint: &str) -> Option<(String, u16)> {
-    let (host, port) = endpoint.rsplit_once(':')?;
-    let port: u16 = port.parse().ok()?;
-    Some((host.to_string(), port))
+    instances::split_endpoint(endpoint)
 }
 
 /// Renders the local-service status marker for the `SVC` column.
@@ -1333,12 +1424,48 @@ pub async fn run_web_remote(eff: &Eff) -> Result<()> {
         },
         display_url: Some(format!("https://{to}:{remote_port}")),
     }];
-    let on_ready = record_ready_hook(
+
+    // The run registry entry (`ltr -l`) must name the port the relay actually
+    // assigned to the console tunnel, which differs from the requested one
+    // whenever that port was taken.
+    let record = Arc::new(std::sync::Mutex::new(RemoteRecord::new(
         "web",
-        Some(format!("{to}:{remote_port}")),
-        Some(to.clone()),
-        Vec::new(),
-    );
+        &to,
+        remote_port,
+    )));
+    let assigned = Arc::new(AtomicU16::new(0));
+    {
+        let record = Arc::clone(&record);
+        let assigned = Arc::clone(&assigned);
+        state
+            .on_system_remote_assigned(move |role, _to, remote_port| {
+                if role != SystemTunnelRole::WebConsole {
+                    return;
+                }
+                assigned.store(remote_port, Ordering::Relaxed);
+                let note = record
+                    .lock()
+                    .ok()
+                    .and_then(|mut record| record.reassigned(remote_port));
+                if let Some(note) = note {
+                    println!("{note}");
+                }
+            })
+            .await;
+    }
+    let (ready_tx, ready_rx) = oneshot::channel::<Vec<String>>();
+    daemon::spawn_finish(ready_rx);
+    let on_ready: web::OnReadyAddr = {
+        let record = Arc::clone(&record);
+        let assigned = Arc::clone(&assigned);
+        Box::new(move |addr: SocketAddr| {
+            let port = assigned.load(Ordering::Relaxed);
+            let _ = record
+                .lock()
+                .map(|mut record| record.register(addr.to_string(), (port != 0).then_some(port)));
+            let _ = ready_tx.send(Vec::new());
+        })
+    };
     let result = web::run_managed_on_ready(
         web::ServeConfig {
             addr: eff.web_addr,
@@ -1682,6 +1809,67 @@ mod tests {
 
         Record::remove(record.pid);
         Record::remove(console.pid);
+        match old {
+            Some(value) => env::set_var("XDG_DATA_HOME", value),
+            None => env::remove_var("XDG_DATA_HOME"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn remote_record_follows_reassigned_ports() {
+        use std::{fs, time::SystemTime};
+
+        use crate::instances::load_live;
+
+        let _guard = crate::instances::DATA_DIR_GUARD
+            .lock()
+            .expect("data dir lock should not be poisoned");
+        let root = std::env::temp_dir().join(format!(
+            "ltr-cli-remote-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let old = env::var_os("XDG_DATA_HOME");
+        env::set_var("XDG_DATA_HOME", &root);
+
+        // Before the tunnel is up, the requested port stands in.
+        let mut record = super::RemoteRecord::new("ssh", "relay.example", 2222);
+        assert_eq!(record.register("127.0.0.1:22".into(), None), 2222);
+        let listed = load_live().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].remote.as_deref(), Some("relay.example:2222"));
+        let started_at = listed[0].started_at;
+
+        // The relay moved the tunnel: the listing follows, while the process
+        // identity and start time stay put.
+        let note = record
+            .reassigned(26322)
+            .expect("a changed port is reported");
+        assert!(note.contains("relay.example:26322"), "{note}");
+        let listed = load_live().unwrap();
+        assert_eq!(listed.len(), 1, "the record is updated in place");
+        assert_eq!(listed[0].remote.as_deref(), Some("relay.example:26322"));
+        assert_eq!(listed[0].pid, std::process::id());
+        assert_eq!(listed[0].started_at, started_at);
+
+        // The relay handing back the port it already gave changes nothing.
+        assert_eq!(record.reassigned(26322), None);
+        assert_eq!(load_live().unwrap().len(), 1);
+
+        // A port the relay already assigned when the record is written is
+        // the one listed, not the requested one.
+        let mut record = super::RemoteRecord::new("web", "relay.example", 7836);
+        assert_eq!(record.register("127.0.0.1:7836".into(), Some(45961)), 45961);
+        let listed = load_live().unwrap();
+        assert_eq!(listed[0].kind, "web");
+        assert_eq!(listed[0].remote.as_deref(), Some("relay.example:45961"));
+
+        crate::instances::Record::remove(std::process::id());
         match old {
             Some(value) => env::set_var("XDG_DATA_HOME", value),
             None => env::remove_var("XDG_DATA_HOME"),

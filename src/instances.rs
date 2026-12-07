@@ -83,6 +83,23 @@ impl Record {
                 .unwrap_or(0),
         }
     }
+
+    /// Copies this record with a new remote endpoint, keeping its identity and
+    /// start time. The relay can move a tunnel to another port at any
+    /// reconnect, and listings must show the port that is live.
+    pub fn with_remote(&self, remote: String) -> Self {
+        Self {
+            remote: Some(remote),
+            ..self.clone()
+        }
+    }
+}
+
+/// Splits a `host:port` record endpoint; `None` when no trailing port parses.
+pub fn split_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    let (host, port) = endpoint.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    Some((host.to_string(), port))
 }
 
 /// Reads Linux process start ticks (field 22 in `/proc/<pid>/stat`).

@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Serializes tests that run a relay, since the control port is fixed.
+static RELAY_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Spawns the ltr binary with isolated XDG/HOME state and piped output.
 fn spawn_ltr(args: &[&str], root: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_ltr"))
@@ -266,6 +269,7 @@ fn pipe_to_head_exits_cleanly() {
 
 #[test]
 fn server_survives_stopped_client() {
+    let _relay_guard = RELAY_GUARD.lock().unwrap();
     let root = std::env::temp_dir().join(format!(
         "ltr-sigpipe-{}",
         std::time::SystemTime::now()
@@ -305,6 +309,174 @@ fn server_survives_stopped_client() {
         "server pid {server_pid} should still be listed, got: {out}"
     );
 
+    let _ = run_ltr_to_completion(&["-s", "7835"], &root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn web_instance_record_names_the_assigned_remote_port() {
+    let _relay_guard = RELAY_GUARD.lock().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "ltr-web-record-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let (out, code) = run_ltr_to_completion(&["conf", "set", "to", "localhost"], &root);
+    assert_eq!(code, Some(0), "conf set output: {out}");
+
+    // Start the relay in the background. Console-managed tunnels always use
+    // TLS, so the relay keeps its default.
+    let mut server = spawn_ltr(&["server"], &root);
+    let rx = line_reader(server.stdout.take());
+    let mut listening = false;
+    let server_pid: String = loop {
+        let line = recv_line(&rx);
+        if line.starts_with("LTR server listening on ") {
+            listening = true;
+        }
+        if let Some(pid) = line
+            .strip_prefix("LTR running in background (pid ")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            break pid.to_string();
+        }
+    };
+    assert!(listening, "the relay should report its control listener");
+    let server_pid: u32 = server_pid.parse().expect("server pid");
+    let _ = server.wait().unwrap();
+
+    // A live tunnel already holds the remote port the console will ask for.
+    // The relay checks that it is alive, leaves it alone, and hands the
+    // console a different port.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut holder = spawn_ltr(&["8000", "-p", &taken.to_string()], &root);
+    let rx = line_reader(holder.stdout.take());
+    let mut holding = false;
+    loop {
+        let line = recv_line(&rx);
+        holding |= line.ends_with(&format!("localhost:{taken}"));
+        if line.starts_with("LTR running in background (pid ") {
+            break;
+        }
+    }
+    let _ = holder.wait().unwrap();
+    assert!(holding, "the first tunnel should hold port {taken}");
+
+    let mut web = spawn_ltr(
+        &["--web-addr", "127.0.0.1:0", "web", "-p", &taken.to_string()],
+        &root,
+    );
+    let rx = line_reader(web.stdout.take());
+    let mut startup = Vec::new();
+    loop {
+        let line = recv_line(&rx);
+        if line.starts_with("LTR running in background (pid ") {
+            break;
+        }
+        startup.push(line);
+    }
+    let _ = web.wait().unwrap();
+
+    let remote: String = startup
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix("Remote web console: https://localhost:"))
+        .expect("the console reports the address the relay gave it")
+        .to_string();
+    assert_ne!(
+        remote,
+        taken.to_string(),
+        "a port held by a live tunnel was handed out anyway"
+    );
+
+    // The listing must agree with the console, not with the port it asked
+    // for, while the first tunnel keeps the port it was given.
+    let (out, code) = run_ltr_to_completion(&["-l"], &root);
+    assert_eq!(code, Some(0), "list output: {out}");
+    let row = |kind: &str| {
+        out.lines()
+            .find(|line| line.split_whitespace().nth(1) == Some(kind))
+            .unwrap_or_else(|| panic!("no {kind} row in list output: {out}"))
+            .to_string()
+    };
+    let web_row = row("web");
+    assert!(
+        web_row.contains(&format!("localhost:{remote}")),
+        "the web row should show the assigned port {remote}: {out}"
+    );
+    assert!(
+        !web_row.contains(&format!("localhost:{taken}")),
+        "the web row should not show the requested port {taken}: {out}"
+    );
+    assert!(
+        row("tunnel").contains(&format!("localhost:{taken}")),
+        "the first tunnel should still hold {taken}: {out}"
+    );
+    assert!(out.contains(&server_pid.to_string()), "list output: {out}");
+
+    let _ = run_ltr_to_completion(&["-s", &remote], &root);
+    let _ = run_ltr_to_completion(&["-s", &taken.to_string()], &root);
+    let _ = run_ltr_to_completion(&["-s", "7835"], &root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn duplicate_tunnel_exits_with_its_own_status() {
+    let _relay_guard = RELAY_GUARD.lock().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "ltr-duplicate-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let (out, code) = run_ltr_to_completion(&["conf", "set", "to", "localhost"], &root);
+    assert_eq!(code, Some(0), "conf set output: {out}");
+
+    let mut server = spawn_ltr(&["server"], &root);
+    let rx = line_reader(server.stdout.take());
+    loop {
+        let line = recv_line(&rx);
+        if line.starts_with("LTR running in background (pid ") {
+            break;
+        }
+    }
+    let _ = server.wait().unwrap();
+
+    let mut tunnel = spawn_ltr(&["8000"], &root);
+    let rx = line_reader(tunnel.stdout.take());
+    let mut remote_port = None;
+    loop {
+        let line = recv_line(&rx);
+        if let Some(port) = line.strip_prefix("LTR local tunnel: 127.0.0.1:8000 -> localhost:") {
+            remote_port = Some(port.to_string());
+        }
+        if line.starts_with("LTR running in background (pid ") {
+            break;
+        }
+    }
+    let _ = tunnel.wait().unwrap();
+    let remote_port = remote_port.expect("the tunnel reports its remote port");
+
+    // A second tunnel for the same local endpoint is refused with a status a
+    // service manager can tell apart from a crash, so it stops restarting.
+    let (out, code) = run_ltr_to_completion(&["8000"], &root);
+    assert_eq!(
+        code,
+        Some(ltr_cli::cli::EXIT_DUPLICATE_TUNNEL),
+        "output: {out}"
+    );
+    assert!(out.contains("already running"), "output: {out}");
+    assert!(out.contains("ltr -s 8000"), "output: {out}");
+
+    let (out, code) = run_ltr_to_completion(&["-s", &remote_port], &root);
+    assert_eq!(code, Some(0), "stop output: {out}");
     let _ = run_ltr_to_completion(&["-s", "7835"], &root);
     let _ = std::fs::remove_dir_all(&root);
 }

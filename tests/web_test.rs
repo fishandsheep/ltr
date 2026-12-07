@@ -1,5 +1,6 @@
 use std::{
     env, fs,
+    process::Command,
     sync::{LazyLock, OnceLock},
     time::Duration,
 };
@@ -817,5 +818,289 @@ async fn managed_web_adopts_identical_user_tunnel() -> Result<()> {
 
     shutdown_tx.send(()).unwrap();
     task.await??;
+    Ok(())
+}
+
+/// Serves one plaintext HTTP response per connection, standing in for a web
+/// service behind a tunnel.
+async fn spawn_http_service() -> Result<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            });
+        }
+    });
+    Ok(port)
+}
+
+#[tokio::test]
+async fn user_tunnel_protocol_is_detected_when_it_starts() -> Result<()> {
+    let _guard = SERIAL_GUARD.lock().await;
+    let _server = spawn_server(None).await?;
+    let service_port = spawn_http_service().await?;
+    let app = router(WebState::new(remote_session(SessionMode::RemoteWeb)));
+
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tunnels")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&TunnelConfig {
+                    local_port: service_port,
+                    ..tunnel_config("site")
+                })?))
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(create_response.status(), StatusCode::CREATED);
+    let id = json_response(create_response).await["id"]
+        .as_str()
+        .expect("id should exist")
+        .to_string();
+
+    let start_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/tunnels/{id}/start"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(start_response.status(), StatusCode::OK);
+
+    // Nobody asks for a detection: the console identifies the service by
+    // itself once the tunnel is up, which is what makes its links usable.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut tunnel = json!(null);
+    loop {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tunnels")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await?;
+        let tunnels = json_response(response).await;
+        tunnel = tunnels
+            .as_array()
+            .and_then(|tunnels| tunnels.iter().find(|item| item["id"] == id.as_str()))
+            .cloned()
+            .unwrap_or(json!(null));
+        if tunnel["status"] == "Running" && !tunnel["service_proto"].is_null() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "protocol was not detected: {tunnel}"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(tunnel["service_proto"], "http");
+    assert!(tunnel["remote_port"].as_u64().is_some());
+    Ok(())
+}
+
+/// Restores the data directory and reaps the owner processes when the test
+/// ends, however it ends.
+#[cfg(unix)]
+struct InstanceFixture {
+    old_data_dir: Option<std::ffi::OsString>,
+    old_home: Option<std::ffi::OsString>,
+    root: std::path::PathBuf,
+    owners: Vec<std::process::Child>,
+}
+
+#[cfg(unix)]
+impl InstanceFixture {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("ltr-web-instances-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let old_data_dir = env::var_os("XDG_DATA_HOME");
+        let old_home = env::var_os("HOME");
+        // Linux reads the data directory from XDG_DATA_HOME, macOS from HOME.
+        env::set_var("XDG_DATA_HOME", root.join("data"));
+        env::set_var("HOME", &root);
+        Ok(Self {
+            old_data_dir,
+            old_home,
+            root,
+            owners: Vec::new(),
+        })
+    }
+
+    /// Starts a process that only sits there, so a record can name a pid that
+    /// is really alive without being this test.
+    fn spawn_owner(&mut self) -> Result<u32> {
+        let owner = Command::new("sleep").arg("60").spawn()?;
+        let pid = owner.id();
+        self.owners.push(owner);
+        Ok(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for InstanceFixture {
+    fn drop(&mut self) {
+        for owner in &mut self.owners {
+            let _ = owner.kill();
+            let _ = owner.wait();
+        }
+        match self.old_data_dir.take() {
+            Some(path) => env::set_var("XDG_DATA_HOME", path),
+            None => env::remove_var("XDG_DATA_HOME"),
+        }
+        match self.old_home.take() {
+            Some(path) => env::set_var("HOME", path),
+            None => env::remove_var("HOME"),
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn instances_api_lists_tunnels_of_other_processes() -> Result<()> {
+    use ltr_cli::instances::Record;
+
+    let _guard = SERIAL_GUARD.lock().await;
+    let mut fixture = InstanceFixture::new()?;
+    let record = |pid: u32, kind: &str, local: String, remote: String, started_at: u64| Record {
+        pid,
+        process_start: None,
+        kind: kind.to_string(),
+        local,
+        remote: Some(remote),
+        to: Some("relay.example".to_string()),
+        started_at,
+    };
+
+    // `ltr ssh` run from a terminal, and a plain tunnel in front of a web service.
+    let service_port = spawn_http_service().await?;
+    let ssh_pid = fixture.spawn_owner()?;
+    let tunnel_pid = fixture.spawn_owner()?;
+    record(
+        ssh_pid,
+        "ssh",
+        "127.0.0.1:22".to_string(),
+        "relay.example:2222".to_string(),
+        1_700_000_000,
+    )
+    .write()?;
+    record(
+        tunnel_pid,
+        "tunnel",
+        format!("127.0.0.1:{service_port}"),
+        "relay.example:40000".to_string(),
+        1_700_000_001,
+    )
+    .write()?;
+    // A console from another process and this process's own console tunnel
+    // are not relay tunnels.
+    let console_pid = fixture.spawn_owner()?;
+    record(
+        console_pid,
+        "console",
+        "127.0.0.1:7836".to_string(),
+        "relay.example:7836".to_string(),
+        1_700_000_002,
+    )
+    .write()?;
+    Record::new(
+        "web",
+        "127.0.0.1:7836".to_string(),
+        Some("relay.example:7836".to_string()),
+        Some("relay.example".to_string()),
+    )
+    .write()?;
+
+    let app = router(WebState::new(remote_session(SessionMode::RemoteWeb)));
+    let list = || {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/instances")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("request should succeed");
+            assert_eq!(response.status(), StatusCode::OK);
+            json_response(response).await
+        }
+    };
+
+    // The plain tunnel is fingerprinted in the background, so its protocol
+    // shows up on a later poll.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut body = list().await;
+    while body
+        .as_array()
+        .is_some_and(|instances| instances.iter().any(|item| item["service_proto"].is_null()))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "protocol was not detected: {body}"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+        body = list().await;
+    }
+
+    let instances = body.as_array().expect("instances array");
+    assert_eq!(instances.len(), 2, "{body}");
+    let by_name = |name: &str| {
+        instances
+            .iter()
+            .find(|item| item["config"]["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} should be listed: {body}"))
+    };
+    let ssh = by_name("ssh");
+    assert_eq!(ssh["kind"], "External");
+    assert_eq!(ssh["pid"], ssh_pid);
+    assert_eq!(ssh["status"], "Running");
+    assert_eq!(ssh["locked"], true);
+    assert_eq!(ssh["remote_port"], 2222);
+    assert_eq!(ssh["config"]["local_host"], "127.0.0.1");
+    assert_eq!(ssh["config"]["local_port"], 22);
+    assert_eq!(ssh["config"]["to"], "relay.example");
+    // Never linkable: the console knows what `ltr ssh` forwards.
+    assert_eq!(ssh["service_proto"], "ssh");
+    assert_eq!(ssh["created_at"], "2023-11-14T22:13:20Z");
+    assert_eq!(ssh["has_secret"], false);
+
+    let tunnel = by_name("tunnel");
+    assert_eq!(tunnel["pid"], tunnel_pid);
+    assert_eq!(tunnel["remote_port"], 40000);
+    assert_eq!(tunnel["service_proto"], "http");
+    assert_eq!(tunnel["created_at"], "2023-11-14T22:13:21Z");
+
+    // Instances cannot be driven from here: they belong to their own process.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/tunnels/instance-{ssh_pid}/stop"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
     Ok(())
 }

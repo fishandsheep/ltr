@@ -41,16 +41,23 @@ async function request(path, options = {}) {
 }
 
 /** Normalize one tunnel record. The API serializes Rust enums PascalCase
- * ("Stopped"); the UI speaks lowercase everywhere (i18n keys, CSS classes,
- * status comparisons). */
+ *  ("Stopped", "User"); the UI speaks lowercase everywhere (i18n keys, CSS
+ *  classes, status comparisons). */
 function normalizeTunnel(tunnel) {
-  return { ...tunnel, status: String(tunnel.status ?? '').toLowerCase() };
+  return {
+    ...tunnel,
+    status: String(tunnel.status ?? '').toLowerCase(),
+    kind: String(tunnel.kind ?? '').toLowerCase(),
+  };
 }
 
 export const api = {
   session: () => request('/api/session'),
   listTunnels: async () =>
     (await request('/api/tunnels')).map(normalizeTunnel),
+  /** Relay tunnels owned by other ltr processes on this machine; read-only. */
+  listInstances: async () =>
+    (await request('/api/instances')).map(normalizeTunnel),
   createTunnel: (payload) =>
     request('/api/tunnels', { method: 'POST', body: JSON.stringify(payload) }),
   updateTunnel: (id, payload) =>

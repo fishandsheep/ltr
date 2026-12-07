@@ -3,7 +3,7 @@
 
 #![allow(missing_docs)]
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use tokio::{
     sync::{mpsc, oneshot, Mutex, RwLock},
@@ -11,13 +11,34 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::client::{run_local, LocalArgs};
+use crate::client::{run_local, LocalArgs, TunnelEvent, TunnelStatsSnapshot};
+use crate::instances::{self, Record};
 
 use super::registry::{self, TunnelRegistry};
 use super::runtime::{TunnelRole, TunnelRuntime};
-use super::session::{conflict, internal, normalize_config, not_found, ServiceProto};
+// The remaining session types arrive through the `pub use` re-export below.
+use super::session::{conflict, internal, normalize_config, not_found, unix_rfc3339, ServiceProto};
 
 const POLL_DELAY: Duration = Duration::from_millis(50);
+
+/// Receives the remote endpoint the relay assigned to a system tunnel.
+type SystemRemoteListener = Arc<dyn Fn(SystemTunnelRole, &str, u16) + Send + Sync>;
+
+/// Identifies one run of an external `ltr` process, so a cached protocol
+/// fingerprint never carries over to a restarted process.
+type InstanceKey = (u32, u64, String);
+
+/// The result of one run-registry scan and when it happened.
+type InstanceScan = Option<(std::time::Instant, Vec<TunnelInfo>)>;
+
+/// Run-registry kinds that expose a local service through a relay. Consoles
+/// and servers do not, so they are not listed as tunnels.
+const INSTANCE_KINDS: [&str; 3] = ["ssh", "tunnel", "web"];
+
+/// How long one scan of the run registry serves every listing. The console
+/// polls it every couple of seconds, and each scan checks every record's
+/// process for life, which spawns `tasklist` on Windows.
+const INSTANCE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Shared web state.
 #[derive(Clone)]
@@ -33,6 +54,12 @@ pub struct WebState {
     store_blocked: Option<Arc<String>>,
     start_lock: Arc<Mutex<()>>,
     persist_lock: Arc<Mutex<()>>,
+    system_remote_listener: Arc<std::sync::RwLock<Option<SystemRemoteListener>>>,
+    /// Protocol fingerprints of tunnels owned by other `ltr` processes.
+    /// `None` marks a probe that is still running.
+    instance_protos: Arc<std::sync::Mutex<HashMap<InstanceKey, Option<ServiceProto>>>>,
+    /// The last run-registry scan and when it happened.
+    instance_scan: Arc<std::sync::Mutex<InstanceScan>>,
 }
 
 impl fmt::Debug for WebState {
@@ -160,6 +187,9 @@ impl WebState {
             store_blocked,
             start_lock: Arc::new(Mutex::new(())),
             persist_lock: Arc::new(Mutex::new(())),
+            system_remote_listener: Arc::new(std::sync::RwLock::new(None)),
+            instance_protos: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            instance_scan: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -219,6 +249,49 @@ impl WebState {
         }
         views.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         views
+    }
+
+    /// Lists the relay tunnels other `ltr` processes on this machine are
+    /// running, such as `ltr ssh`. Their process owns them, so they are
+    /// read-only here. The registry is rescanned at most every
+    /// [`INSTANCE_SCAN_INTERVAL`]; a tunnel that just started or moved to
+    /// another port shows up on the following scan.
+    pub async fn list_instances(&self) -> Vec<TunnelInfo> {
+        {
+            let scan = self
+                .instance_scan
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((at, views)) = scan.as_ref() {
+                if at.elapsed() < INSTANCE_SCAN_INTERVAL {
+                    return views.clone();
+                }
+            }
+        }
+        let records = tokio::task::spawn_blocking(instances::load_live)
+            .await
+            .ok()
+            .and_then(|records| records.ok())
+            .unwrap_or_default();
+        let views = instance_views(&records, std::process::id(), &self.instance_protos);
+        *self
+            .instance_scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((std::time::Instant::now(), views.clone()));
+        views
+    }
+
+    /// Registers a callback for every remote endpoint the relay assigns to a
+    /// system tunnel, so surfaces outside the console can follow port changes.
+    pub async fn on_system_remote_assigned(
+        &self,
+        listener: impl Fn(SystemTunnelRole, &str, u16) + Send + Sync + 'static,
+    ) {
+        *self
+            .system_remote_listener
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(listener));
     }
 
     pub async fn create_tunnel(&self, config: TunnelConfig) -> Result<String, StateError> {
@@ -442,7 +515,17 @@ impl WebState {
             runtime.status = TunnelStatus::Starting;
             runtime.remote_port = None;
             runtime.error = None;
-            runtime.service_proto = None;
+            // System tunnels expose a service whose protocol is known by
+            // construction, so no request is made to it.
+            runtime.service_proto = match runtime.role {
+                TunnelRole::WebConsole => Some(if self.web_tls.as_ref().is_some() {
+                    ServiceProto::Https
+                } else {
+                    ServiceProto::Http
+                }),
+                TunnelRole::Ssh => Some(ServiceProto::Ssh),
+                TunnelRole::User => None,
+            };
             runtime.touch();
             let tunnel_name = runtime.config.name.clone();
             runtime.push_log(format!("starting tunnel {tunnel_name}"));
@@ -455,12 +538,24 @@ impl WebState {
         let state_for_events = self.clone();
         tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
+                let started = matches!(event, TunnelEvent::Started { .. });
                 let remote_update = {
                     let mut runtime = entry_for_events.lock().await;
                     runtime.apply_event(event)
                 };
                 if let Some((role, to, remote_port)) = remote_update {
                     update_session_remote(&state_for_events, role, &to, remote_port).await;
+                }
+                if started {
+                    // The service is already being exposed through the relay;
+                    // one local request identifies its protocol, which decides
+                    // whether the console can link to it.
+                    let entry = Arc::clone(&entry_for_events);
+                    tokio::spawn(async move {
+                        if entry.lock().await.role == TunnelRole::User {
+                            let _ = super::probe::detect_tunnel_service(&entry).await;
+                        }
+                    });
                 }
             }
         });
@@ -704,16 +799,104 @@ impl WebState {
 }
 
 async fn update_session_remote(state: &WebState, role: TunnelRole, to: &str, remote_port: u16) {
-    let mut session = state.session.write().await;
-    match role {
+    let system_role = match role {
         TunnelRole::WebConsole => {
-            session.web_remote_url = Some(format!("https://{to}:{remote_port}"));
+            state.session.write().await.web_remote_url =
+                Some(format!("https://{to}:{remote_port}"));
+            SystemTunnelRole::WebConsole
         }
         TunnelRole::Ssh => {
-            session.ssh_remote_endpoint = Some(format!("{to}:{remote_port}"));
+            state.session.write().await.ssh_remote_endpoint = Some(format!("{to}:{remote_port}"));
+            SystemTunnelRole::Ssh
         }
-        TunnelRole::User => {}
+        TunnelRole::User => return,
+    };
+    let listener = state
+        .system_remote_listener
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    // Called outside the session lock: listeners do their own I/O.
+    if let Some(listener) = listener {
+        listener(system_role, to, remote_port);
     }
+}
+
+/// Builds the read-only views of relay tunnels owned by other processes,
+/// requesting a protocol fingerprint for each one not identified yet.
+fn instance_views(
+    records: &[Record],
+    self_pid: u32,
+    cache: &Arc<std::sync::Mutex<HashMap<InstanceKey, Option<ServiceProto>>>>,
+) -> Vec<TunnelInfo> {
+    let key_of = |record: &Record| (record.pid, record.started_at, record.local.clone());
+    let mut fingerprints = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fingerprints.retain(|key, _| records.iter().any(|record| key_of(record) == *key));
+
+    let now = super::session::now_rfc3339();
+    let mut views = Vec::new();
+    for record in records {
+        if record.pid == self_pid || !INSTANCE_KINDS.contains(&record.kind.as_str()) {
+            continue;
+        }
+        let Some((local_host, local_port)) = instances::split_endpoint(&record.local) else {
+            continue;
+        };
+        let Some((to, remote_port)) = record.remote.as_deref().and_then(instances::split_endpoint)
+        else {
+            continue;
+        };
+        let key = key_of(record);
+        let service_proto = match record.kind.as_str() {
+            // Known by construction; nothing is sent to these services.
+            "ssh" => Some(ServiceProto::Ssh),
+            "web" => Some(ServiceProto::Https),
+            _ => match fingerprints.get(&key) {
+                // `None` here is a probe that is already on its way.
+                Some(service_proto) => *service_proto,
+                None => {
+                    // Mark the probe as running before releasing the lock, so
+                    // concurrent listings never approach the service twice.
+                    fingerprints.insert(key.clone(), None);
+                    let cache = Arc::clone(cache);
+                    let (host, port) = (local_host.clone(), local_port);
+                    tokio::spawn(async move {
+                        let proto = super::probe::probe_service_proto(&host, port).await;
+                        cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(key, Some(proto));
+                    });
+                    None
+                }
+            },
+        };
+        views.push(TunnelInfo {
+            id: format!("instance-{}", record.pid),
+            config: PublicTunnelConfig {
+                name: record.kind.clone(),
+                local_port,
+                to,
+                port: Some(remote_port),
+                local_host,
+            },
+            status: TunnelStatus::Running,
+            remote_port: Some(remote_port),
+            error: None,
+            has_secret: false,
+            kind: TunnelKind::External,
+            locked: true,
+            display_url: None,
+            created_at: unix_rfc3339(record.started_at),
+            updated_at: now.clone(),
+            service_proto,
+            stats: TunnelStatsSnapshot::default(),
+            pid: Some(record.pid),
+        });
+    }
+    views
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,5 +1616,223 @@ mod tests {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("::1"));
         assert!(!is_loopback_host("192.168.1.10"));
+    }
+
+    fn system_spec(
+        role: SystemTunnelRole,
+        name: &str,
+        local_port: u16,
+        remote_port: u16,
+    ) -> super::SystemTunnelSpec {
+        super::SystemTunnelSpec {
+            role,
+            config: TunnelConfig {
+                local_host: "127.0.0.1".into(),
+                local_port,
+                port: Some(remote_port),
+                ..config(name)
+            },
+            display_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn system_tunnel_protocol_is_known_without_probing() {
+        let secure = super::WebTlsConfig {
+            cert_pem: Vec::new(),
+            key_pem: Vec::new(),
+        };
+        let state = WebState::with_security(
+            SessionInfo {
+                loopback_only: true,
+                ..SessionInfo::local()
+            },
+            None,
+            Some(secure),
+        );
+        let web = state
+            .create_system_tunnel(system_spec(
+                SystemTunnelRole::WebConsole,
+                "Web Console",
+                7836,
+                7836,
+            ))
+            .await
+            .expect("create should work");
+        let ssh = state
+            .create_system_tunnel(system_spec(SystemTunnelRole::Ssh, "SSH", 22, 2222))
+            .await
+            .expect("create should work");
+        // No relay is listening for these starts; the protocol is recorded
+        // before any connection is attempted.
+        let _ = state.start_tunnel(&web).await;
+        let _ = state.start_tunnel(&ssh).await;
+        assert_eq!(
+            state.get_tunnel(&web).await.unwrap().service_proto,
+            Some(super::ServiceProto::Https)
+        );
+        assert_eq!(
+            state.get_tunnel(&ssh).await.unwrap().service_proto,
+            Some(super::ServiceProto::Ssh)
+        );
+
+        // The console tunnel speaks whatever the console itself speaks.
+        let plain = WebState::default();
+        let web = plain
+            .create_system_tunnel(system_spec(
+                SystemTunnelRole::WebConsole,
+                "Web Console",
+                7836,
+                7836,
+            ))
+            .await
+            .expect("create should work");
+        let _ = plain.start_tunnel(&web).await;
+        assert_eq!(
+            plain.get_tunnel(&web).await.unwrap().service_proto,
+            Some(super::ServiceProto::Http)
+        );
+    }
+
+    #[tokio::test]
+    async fn reassigned_remote_port_reaches_runtime_session_and_listeners() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::client::TunnelEvent;
+
+        let state = WebState::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        state
+            .on_system_remote_assigned(move |role, to, remote_port| {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((role, to.to_string(), remote_port));
+            })
+            .await;
+
+        let id = state
+            .create_system_tunnel(super::SystemTunnelSpec {
+                display_url: Some("https://example.com:9000".to_string()),
+                ..system_spec(SystemTunnelRole::WebConsole, "Web Console", 7836, 9000)
+            })
+            .await
+            .expect("create should work");
+        let entry = state.entry(&id).await.expect("entry should exist");
+        {
+            let mut runtime = entry.lock().await;
+            let started = runtime
+                .apply_event(TunnelEvent::Started {
+                    remote_port: Some(9000),
+                })
+                .expect("system tunnels report their endpoint");
+            super::update_session_remote(&state, started.0, &started.1, started.2).await;
+
+            let moved = runtime
+                .apply_event(TunnelEvent::RemotePort(9100))
+                .expect("a moved system tunnel reports its new endpoint");
+            super::update_session_remote(&state, moved.0, &moved.1, moved.2).await;
+
+            assert_eq!(runtime.remote_port, Some(9100));
+            assert_eq!(
+                runtime.display_url.as_deref(),
+                Some("https://example.com:9100")
+            );
+        }
+
+        assert_eq!(
+            state.session().await.web_remote_url.as_deref(),
+            Some("https://example.com:9100")
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (
+                    SystemTunnelRole::WebConsole,
+                    "example.com".to_string(),
+                    9000
+                ),
+                (
+                    SystemTunnelRole::WebConsole,
+                    "example.com".to_string(),
+                    9100
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_views_follow_the_registry_and_skip_non_tunnels() {
+        use std::sync::Arc;
+
+        use crate::instances::Record;
+
+        use super::{instance_views, InstanceKey};
+
+        let record = |pid: u32, kind: &str, local: &str| Record {
+            pid,
+            process_start: None,
+            kind: kind.to_string(),
+            local: local.to_string(),
+            remote: Some("relay.example:2222".to_string()),
+            to: Some("relay.example".to_string()),
+            started_at: 1_700_000_000,
+        };
+        let cache = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            InstanceKey,
+            Option<super::ServiceProto>,
+        >::new()));
+        let records = vec![
+            record(4_000_001, "ssh", "127.0.0.1:22"),
+            // Consoles and servers are not tunnels; this process is not external.
+            record(4_000_002, "console", "127.0.0.1:7836"),
+            record(4_000_003, "server", "0.0.0.0:7835"),
+            record(std::process::id(), "web", "127.0.0.1:7836"),
+            // Without a remote endpoint there is nothing to show.
+            Record {
+                remote: None,
+                ..record(4_000_004, "tunnel", "127.0.0.1:8000")
+            },
+        ];
+
+        let views = instance_views(&records, std::process::id(), &cache);
+        assert_eq!(views.len(), 1, "{views:?}");
+        assert_eq!(views[0].kind, TunnelKind::External);
+        assert_eq!(views[0].pid, Some(4_000_001));
+        assert_eq!(views[0].status, TunnelStatus::Running);
+        assert_eq!(views[0].remote_port, Some(2222));
+        assert_eq!(views[0].config.name, "ssh");
+        assert_eq!(views[0].config.to, "relay.example");
+        assert_eq!(views[0].config.port, Some(2222));
+        assert!(views[0].locked);
+        assert_eq!(views[0].created_at, "2023-11-14T22:13:20Z");
+        // The service protocol of an `ltr ssh` tunnel is known, so nothing is probed.
+        assert_eq!(views[0].service_proto, Some(super::ServiceProto::Ssh));
+        assert!(cache.lock().unwrap().is_empty());
+
+        // A plain tunnel is probed once, and its fingerprint is dropped once
+        // the process that owns it is gone.
+        let tunnel_key = (4_000_005, 1_700_000_000, "127.0.0.1:9".to_string());
+        let records = vec![record(4_000_005, "tunnel", "127.0.0.1:9")];
+        let views = instance_views(&records, std::process::id(), &cache);
+        assert_eq!(views[0].service_proto, None, "the probe is still running");
+        assert_eq!(cache.lock().unwrap().get(&tunnel_key), Some(&None));
+        // Port 9 is the discard service: it never answers, so it reads as TCP.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.lock().unwrap().values().all(Option::is_none)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            cache.lock().unwrap().get(&tunnel_key),
+            Some(&Some(super::ServiceProto::Tcp))
+        );
+        let views = instance_views(&records, std::process::id(), &cache);
+        assert_eq!(views[0].service_proto, Some(super::ServiceProto::Tcp));
+
+        instance_views(&[], std::process::id(), &cache);
+        assert!(cache.lock().unwrap().is_empty());
     }
 }

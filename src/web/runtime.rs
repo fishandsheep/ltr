@@ -95,6 +95,7 @@ impl TunnelRuntime {
             updated_at: self.updated_at.clone(),
             service_proto: self.service_proto,
             stats: self.stats,
+            pid: None,
         }
     }
 
