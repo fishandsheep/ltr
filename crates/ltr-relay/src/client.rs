@@ -1,6 +1,14 @@
 //! Client implementation for the LTR service.
 
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +29,10 @@ use crate::transport::{self, BoxedStream, ClientTlsConfig};
 
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+
+/// Time the relay may take to answer a Hello with the assigned port. Handing
+/// over a port held by an unreachable client costs the relay a few seconds.
+const ASSIGN_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Default cap on concurrent accepted data connections per local tunnel.
 pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 256;
@@ -124,6 +136,11 @@ pub enum TunnelEvent {
 
     /// Periodic traffic snapshot for the tunnel.
     Stats(TunnelStatsSnapshot),
+
+    /// The relay moved the tunnel to a different remote port, which happens
+    /// when a reconnect could not get the previous one back. Consumers that
+    /// publish the remote endpoint should follow this event.
+    RemotePort(u16),
 
     /// Tunnel stopped cleanly.
     Stopped,
@@ -272,8 +289,9 @@ pub struct Client {
     /// Local port that is forwarded.
     local_port: u16,
 
-    /// Port that is publicly available on the remote.
-    remote_port: u16,
+    /// Port that is publicly available on the remote. It changes when the
+    /// relay reassigns the tunnel after a reconnect.
+    remote_port: AtomicU16,
 
     /// Port requested on reconnect. Zero means reuse the first assigned port.
     requested_port: u16,
@@ -377,7 +395,7 @@ impl Client {
             to: to.to_string(),
             local_host: local_host.to_string(),
             local_port,
-            remote_port,
+            remote_port: AtomicU16::new(remote_port),
             requested_port: port,
             auth,
             event_tx,
@@ -393,7 +411,7 @@ impl Client {
 
     /// Returns the port publicly available on the remote.
     pub fn remote_port(&self) -> u16 {
-        self.remote_port
+        self.remote_port.load(Ordering::Relaxed)
     }
 
     /// Start the client, listening for new connections.
@@ -445,18 +463,21 @@ impl Client {
                     Ok((stream, remote_port)) => {
                         info!(remote_port, "reconnected to server");
                         this.emit_log(format!("reconnected to {}:{CONTROL_PORT}", this.to));
-                        if remote_port != this.remote_port {
-                            warn!(
-                                previous_remote_port = this.remote_port,
-                                remote_port, "server returned different remote port"
-                            );
-                            this.emit_log(format!(
-                                "server returned remote port {remote_port}; expected {}",
-                                this.remote_port
-                            ));
-                        }
                         conn = Some(stream);
                         reconnect_delay = RECONNECT_MIN_DELAY;
+                        let previous = this.remote_port.swap(remote_port, Ordering::Relaxed);
+                        if remote_port != previous {
+                            // Anything showing the public endpoint must learn
+                            // about the new port, not only the log.
+                            warn!(
+                                previous_remote_port = previous,
+                                remote_port, "relay assigned a different remote port"
+                            );
+                            this.emit_log(format!(
+                                "remote port changed from {previous} to {remote_port}"
+                            ));
+                            emit_event(&this.event_tx, TunnelEvent::RemotePort(remote_port));
+                        }
                     }
                     Err(err) => {
                         warn!(%err, "failed to reconnect to server");
@@ -553,7 +574,7 @@ impl Client {
 
     fn reconnect_port(&self) -> u16 {
         if self.requested_port == 0 {
-            self.remote_port
+            self.remote_port()
         } else {
             self.requested_port
         }
@@ -673,7 +694,10 @@ async fn connect_control(
     }
 
     stream.send(ClientMessage::Hello(port)).await?;
-    let remote_port = match stream.recv_timeout().await? {
+    let reply = timeout(ASSIGN_TIMEOUT, stream.recv())
+        .await
+        .context("timed out waiting for the relay to assign a remote port")?;
+    let remote_port = match reply.context("could not read the relay's assigned port")? {
         Some(ServerMessage::Hello(remote_port)) => remote_port,
         Some(ServerMessage::Error(message)) => bail!("server error: {message}"),
         Some(ServerMessage::Challenge(_)) => {

@@ -116,21 +116,24 @@ impl TunnelRuntime {
                 if let Some(remote_port) = remote_port {
                     self.push_log(format!("remote port assigned: {remote_port}"));
                 }
-                // The relay reassigns occupied ports; surface the change so the
-                // requested port is never silently missing.
-                if let (Some(requested), Some(actual)) = (self.config.port, remote_port) {
-                    if requested != 0 && actual != requested {
-                        let note = format!(
-                            "Remote port {requested} is already in use; using {actual} instead"
-                        );
-                        self.push_log(note.clone());
-                        println!("{note}");
+                self.note_unavailable_port(remote_port, "is already in use; using");
+                self.system_remote(remote_port)
+            }
+            TunnelEvent::RemotePort(remote_port) => {
+                if self.remote_port != Some(remote_port) {
+                    self.push_log(format!("remote port reassigned: {remote_port}"));
+                    if self.role == TunnelRole::WebConsole {
+                        self.display_url =
+                            Some(format!("https://{}:{remote_port}", self.config.to));
                     }
                 }
-                remote_port.and_then(|remote_port| {
-                    (self.role != TunnelRole::User)
-                        .then(|| (self.role, self.config.to.clone(), remote_port))
-                })
+                self.remote_port = Some(remote_port);
+                self.touch();
+                self.note_unavailable_port(
+                    Some(remote_port),
+                    "is still in use; the relay assigned",
+                );
+                self.system_remote(Some(remote_port))
             }
             TunnelEvent::Stopped => {
                 self.status = TunnelStatus::Stopped;
@@ -149,6 +152,26 @@ impl TunnelRuntime {
                 None
             }
         }
+    }
+
+    /// The relay reassigns occupied ports; surface the change so the
+    /// requested port is never silently missing. `why` completes
+    /// "Remote port N …" for whichever happened.
+    fn note_unavailable_port(&mut self, remote_port: Option<u16>, why: &'static str) {
+        if let (Some(requested), Some(actual)) = (self.config.port, remote_port) {
+            if requested != 0 && actual != requested {
+                let note = format!("Remote port {requested} {why} {actual}");
+                self.push_log(note.clone());
+                println!("{note}");
+            }
+        }
+    }
+
+    /// System tunnels publish their remote endpoint on the session.
+    fn system_remote(&self, remote_port: Option<u16>) -> Option<(TunnelRole, String, u16)> {
+        remote_port
+            .filter(|_| self.role != TunnelRole::User)
+            .map(|remote_port| (self.role, self.config.to.clone(), remote_port))
     }
 
     pub(crate) fn push_log(&mut self, message: String) {

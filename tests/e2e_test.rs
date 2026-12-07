@@ -68,12 +68,61 @@ async fn spawn_server(secret: Option<&str>) -> Result<ServerGuard> {
 
 /// Spawns a client with randomly assigned ports, returning the listener and remote address.
 async fn spawn_client(secret: Option<&str>) -> Result<(TcpListener, SocketAddr)> {
+    spawn_client_requesting(0, secret).await
+}
+
+/// Spawns a client asking the relay for `port`, returning the listener and
+/// the remote address actually assigned.
+async fn spawn_client_requesting(
+    port: u16,
+    secret: Option<&str>,
+) -> Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind("localhost:0").await?;
-    let local_port = listener.local_addr()?.port();
-    let client = Client::new("localhost", local_port, "localhost", 0, secret).await?;
+    let client = Client::new(
+        "localhost",
+        listener.local_addr()?.port(),
+        "localhost",
+        port,
+        secret,
+    )
+    .await?;
     let remote_addr = ([127, 0, 0, 1], client.remote_port()).into();
     tokio::spawn(client.listen());
     Ok((listener, remote_addr))
+}
+
+/// Claims `port` on the relay and then goes silent: the control connection
+/// stays open but nothing is ever read or answered, the way a client whose
+/// machine went away without closing it looks from the relay.
+async fn spawn_silent_holder(port: u16) -> Result<TcpStream> {
+    let stream = TcpStream::connect(("localhost", CONTROL_PORT)).await?;
+    let mut framed = Delimited::new(stream);
+    framed.send(ClientMessage::Hello(port)).await?;
+    match framed.recv_timeout().await? {
+        Some(ServerMessage::Hello(assigned)) => assert_eq!(assigned, port),
+        other => return Err(anyhow!("unexpected relay reply: {other:?}")),
+    }
+    Ok(framed.into_parts().io)
+}
+
+/// Reads until the peer closes the connection, failing on a timeout.
+async fn wait_for_eof(stream: &mut TcpStream) -> Result<()> {
+    let mut buf = [0u8; 64];
+    loop {
+        match time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(_)) => {}
+            other => return Err(anyhow!("connection was not closed: {other:?}")),
+        }
+    }
+}
+
+/// Accepts connections and drops them, standing in for a service that has
+/// nothing to say.
+async fn drain_connections(listener: TcpListener) {
+    while let Ok((stream, _)) = listener.accept().await {
+        drop(stream);
+    }
 }
 
 async fn roundtrip(addr: SocketAddr, payload: &'static [u8]) -> Result<()> {
@@ -392,10 +441,14 @@ async fn requested_occupied_port_falls_back_to_free_port() -> Result<()> {
     let _guard = SERIAL_GUARD.lock().await;
     let _server = spawn_server(None).await?;
     let (listener, first_addr) = spawn_client(None).await?;
-    tokio::spawn(run_echo_service(listener, 2));
+    // The first tunnel's echo service also sees the liveness check the relay
+    // sends when the second client asks for its port: one check plus one
+    // round trip, with a spare for a retried round trip.
+    tokio::spawn(run_echo_service(listener, 3));
 
-    // Request the port already held by the first tunnel; the relay should
-    // reassign a free one instead of rejecting the client.
+    // Request the port already held by the first tunnel. The first client is
+    // alive, proves it when the relay asks, and keeps its port; the relay
+    // reassigns a free one to the second client instead of rejecting it.
     let second_listener = TcpListener::bind("localhost:0").await?;
     let second_client = Client::new(
         "localhost",
@@ -415,7 +468,122 @@ async fn requested_occupied_port_falls_back_to_free_port() -> Result<()> {
     tokio::spawn(run_echo_service(second_listener, 1));
     tokio::spawn(second_client.listen());
 
+    // The first tunnel still owns its port and keeps forwarding.
     wait_for_roundtrip(first_addr, b"first").await?;
     wait_for_roundtrip(second_addr, b"second").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn silent_holder_loses_its_port_to_a_new_client() -> Result<()> {
+    let _guard = SERIAL_GUARD.lock().await;
+    let _server = spawn_server(None).await?;
+
+    // A tunnel whose client never answers, like one left behind by a machine
+    // that went away without closing its control connection.
+    let probe = TcpListener::bind("localhost:0").await?;
+    let port = probe.local_addr()?.port();
+    drop(probe);
+    let mut silent = spawn_silent_holder(port).await?;
+
+    // A fixed port must be recoverable: the relay asks the holder to prove it
+    // is alive, waits, then hands the port to the client requesting it.
+    let (listener, addr) = spawn_client_requesting(port, None).await?;
+    assert_eq!(
+        addr.port(),
+        port,
+        "an unresponsive holder must give up its port"
+    );
+    tokio::spawn(run_echo_service(listener, 1));
+
+    wait_for_roundtrip(addr, b"taken over").await?;
+    wait_for_eof(&mut silent).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_reports_reassigned_remote_port() -> Result<()> {
+    use ltr_cli::client::TunnelEvent;
+    use tokio::sync::{mpsc, oneshot};
+
+    let _guard = SERIAL_GUARD.lock().await;
+    wait_for_control_port_closed().await?;
+
+    let local_listener = TcpListener::bind("localhost:0").await?;
+    let local_port = local_listener.local_addr()?.port();
+    let probe = TcpListener::bind("localhost:0").await?;
+    let first_port = probe.local_addr()?.port();
+    drop(probe);
+
+    // A stand-in relay gives the client the port it asks for, then hangs up on
+    // command so the client has to reconnect.
+    let (hangup_tx, hangup_rx) = oneshot::channel::<()>();
+    let fake_control = TcpListener::bind(("localhost", CONTROL_PORT)).await?;
+    let fake_task = tokio::spawn(async move {
+        let (stream, _) = fake_control.accept().await?;
+        // Free the control port for the real relay; the accepted stream stays open.
+        drop(fake_control);
+        let mut stream = Delimited::new(stream);
+        match stream.recv_timeout().await? {
+            Some(ClientMessage::Hello(port)) => assert_eq!(port, first_port),
+            other => return Err(anyhow!("unexpected client message: {other:?}")),
+        }
+        stream.send(ServerMessage::Hello(first_port)).await?;
+        let _ = hangup_rx.await;
+        anyhow::Ok(())
+    });
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let client = Client::new_with_events(
+        "localhost",
+        local_port,
+        "localhost",
+        first_port,
+        None,
+        Some(event_tx),
+    )
+    .await?;
+    assert_eq!(client.remote_port(), first_port);
+    let client_task = tokio::spawn(client.listen());
+    wait_for_control_port_closed().await?;
+
+    // While the client is offline, a live tunnel takes its port.
+    let _server = spawn_server(None).await?;
+    let (drain, occupier_addr) = spawn_client_requesting(first_port, None).await?;
+    assert_eq!(occupier_addr.port(), first_port);
+    tokio::spawn(drain_connections(drain));
+    let echo = tokio::spawn(run_echo_service(local_listener, 1));
+
+    hangup_tx
+        .send(())
+        .map_err(|_| anyhow!("stand-in relay already finished"))?;
+    fake_task.await??;
+
+    // The reconnect cannot get the port back, and the client must say so
+    // rather than keep publishing the old endpoint.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let reassigned = loop {
+        match time::timeout(Duration::from_millis(50), event_rx.recv()).await {
+            Ok(Some(TunnelEvent::RemotePort(port))) => break port,
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(anyhow!("event stream closed before a new port")),
+            Err(_) if std::time::Instant::now() < deadline => {}
+            Err(_) => return Err(anyhow!("no remote port event before timeout")),
+        }
+    };
+    assert_ne!(
+        reassigned, first_port,
+        "occupied port must not be handed out twice"
+    );
+
+    let reassigned_addr: SocketAddr = ([127, 0, 0, 1], reassigned).into();
+    wait_for_roundtrip(reassigned_addr, b"reassigned").await?;
+    echo.await??;
+
+    // The live holder answered the relay's check and kept its port.
+    let reachable = time::timeout(Duration::from_secs(2), TcpStream::connect(occupier_addr)).await;
+    assert!(reachable.is_ok_and(|result| result.is_ok()));
+
+    client_task.abort();
     Ok(())
 }
