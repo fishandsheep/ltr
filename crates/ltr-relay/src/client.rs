@@ -30,9 +30,10 @@ use crate::transport::{self, BoxedStream, ClientTlsConfig};
 const RECONNECT_MIN_DELAY: Duration = Duration::from_secs(1);
 const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// Time the relay may take to answer a Hello with the assigned port. Handing
-/// over a port held by an unreachable client costs the relay a few seconds.
-const ASSIGN_TIMEOUT: Duration = Duration::from_secs(6);
+/// Time the relay may take to answer a Hello with the assigned port. Taking
+/// over a port held by an unreachable client costs it the liveness window
+/// plus the eviction, so this stays well above both.
+const ASSIGN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default cap on concurrent accepted data connections per local tunnel.
 pub const DEFAULT_MAX_ACTIVE_CONNECTIONS: usize = 256;

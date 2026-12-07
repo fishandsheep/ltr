@@ -32,7 +32,14 @@ const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Time a tunnel holder gets to answer a liveness challenge before its port
 /// is handed to the client asking for it.
-const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// The answer is a fresh control connection, which costs the holder at least
+/// three round trips to the relay plus whatever its platform adds: Windows
+/// takes about two seconds merely to refuse the first address `localhost`
+/// resolves to. A window that is too tight evicts a live client and takes
+/// its port away, the very thing the challenge exists to prevent. A generous
+/// one only costs time when the holder really is gone.
+const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Time an evicted holder gets to drop its listener before the relay gives up
 /// on the takeover. It exceeds [`CONTROL_SEND_TIMEOUT`] so a holder that is
